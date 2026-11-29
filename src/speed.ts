@@ -11,6 +11,8 @@ let speedCanvas: HTMLCanvasElement | null = null;
 let speedCtx: CanvasRenderingContext2D | null = null;
 
 const samples: SpeedSample[] = [];
+let lastLoc: unknown = null;
+let lastPos: LatLon | null = null;
 let lastValidAt = 0;
 let lastSpeedKmh: number | null = null;
 
@@ -19,7 +21,7 @@ function getSpeedContext(): CanvasRenderingContext2D | null {
     speedCanvas = document.createElement('canvas');
     speedCanvas.width = 176;
     speedCanvas.height = 76;
-    speedCtx = speedCanvas.getContext('2d');
+    speedCtx = speedCanvas.getContext('2d', { willReadFrequently: false });
   }
   return speedCtx;
 }
@@ -48,29 +50,34 @@ function parseSdkSpeedKmh(loc: unknown): number | null {
 
 function calcInstantCoordSpeedKmh(pos: LatLon, nowMs: number): number | null {
   const prev = samples[samples.length - 1];
-  if (prev && nowMs - prev.timeMs < 20) return null;
+  if (prev && nowMs - prev.timeMs < 15) return null;
 
   samples.push({ lat: pos.lat, lon: pos.lon, timeMs: nowMs });
   if (samples.length > 2) samples.shift();
   if (samples.length < 2) return null;
 
   const dtSec = (samples[1].timeMs - samples[0].timeMs) / 1000;
-  if (dtSec < 0.05 || dtSec > 4) return null;
+  if (dtSec < 0.04 || dtSec > 4) return null;
 
   const distM = calcDistanceMeters(samples[0].lat, samples[0].lon, samples[1].lat, samples[1].lon);
-  if (distM < 0.2) return 0;
+  if (distM < 0.15) return 0;
 
   const kmh = (distM / dtSec) * 3.6;
   return kmh <= 300 ? kmh : null;
 }
 
-export function resolveAgileSpeedText(loc: unknown, pos: LatLon | null): string {
+export function resolveAgileSpeedText(loc?: unknown, pos: LatLon | null = null): string {
   const nowMs = Date.now();
-  const sdkKmh = parseSdkSpeedKmh(loc);
+  if (loc !== undefined) lastLoc = loc;
+  if (pos !== null) lastPos = pos;
 
-  if (sdkKmh !== null && sdkKmh < 0.5) return resetToZero(nowMs);
+  const activeLoc = loc !== undefined ? loc : lastLoc;
+  const activePos = pos !== null ? pos : lastPos;
 
-  const coordKmh = pos ? calcInstantCoordSpeedKmh(pos, nowMs) : null;
+  const sdkKmh = parseSdkSpeedKmh(activeLoc);
+  if (sdkKmh !== null && sdkKmh < 0.4) return resetToZero(nowMs);
+
+  const coordKmh = activePos ? calcInstantCoordSpeedKmh(activePos, nowMs) : null;
   if (coordKmh === 0 && sdkKmh === null) return resetToZero(nowMs);
 
   const speedKmh =
@@ -79,7 +86,10 @@ export function resolveAgileSpeedText(loc: unknown, pos: LatLon | null): string 
       : (sdkKmh ?? coordKmh);
 
   if (speedKmh === null) {
-    return lastSpeedKmh !== null && nowMs - lastValidAt < 500
+    if (lastSpeedKmh !== null && nowMs - lastValidAt > 1200) {
+      return resetToZero(nowMs);
+    }
+    return lastSpeedKmh !== null && nowMs - lastValidAt < 600
       ? `${Math.round(lastSpeedKmh)} km/h`
       : '-- km/h';
   }

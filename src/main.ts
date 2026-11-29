@@ -28,10 +28,15 @@ import {
   renderRoadLinesPngBytes,
 } from './map';
 
+const SPEED_COOLDOWN_MS = 100;
+const MAP_COOLDOWN_MS = 500;
 const inflightCells = new Set<string>();
 
 let currentMemo = '';
 let lastSentSpeedText = '';
+let lastSpeedSentAt = 0;
+let speedDrawing = false;
+let pendingSpeedText: string | null = null;
 let lastExitDialogAt = 0;
 let initStarted = false;
 
@@ -40,7 +45,10 @@ let lastMapRenderTime = 0;
 let lastMapLat: number | null = null;
 let lastMapLon: number | null = null;
 let lastRenderedKey = '';
-let isRenderingMap = false;
+let mapComputing = false;
+let pendingMapPos: LatLon | null = null;
+let mapSending = false;
+let pendingMapPng: number[] | null = null;
 
 function formatReiwa(date: Date): string {
   const year = date.getFullYear();
@@ -170,47 +178,88 @@ async function main() {
     })
   );
 
-  let imageSendChain: Promise<void> = Promise.resolve();
-  const enqueueImageUpdate = (task: () => Promise<unknown>): Promise<void> => {
-    imageSendChain = imageSendChain.then(async () => { await task(); }).catch(() => { });
-    return imageSendChain;
-  };
+  let speedRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   const pushSpeedPng = async (speedText: string, force = false) => {
-    if (!force && speedText === lastSentSpeedText) return;
-    lastSentSpeedText = speedText;
+    if (!force && speedText === lastSentSpeedText && !speedDrawing) return;
 
-    const pngBytes = await renderSpeedPngBytes(speedText);
-    if (pngBytes.length === 0) return;
+    const now = Date.now();
+    const remaining = SPEED_COOLDOWN_MS - (now - lastSpeedSentAt);
+    if (!force && remaining > 0) {
+      pendingSpeedText = speedText;
+      if (speedRetryTimer === null) {
+        speedRetryTimer = setTimeout(() => {
+          speedRetryTimer = null;
+          const next = pendingSpeedText;
+          pendingSpeedText = null;
+          if (next) void pushSpeedPng(next, false);
+        }, remaining);
+      }
+      return;
+    }
+
+    if (speedDrawing) {
+      pendingSpeedText = speedText;
+      return;
+    }
+
+    if (speedRetryTimer !== null) {
+      clearTimeout(speedRetryTimer);
+      speedRetryTimer = null;
+    }
+
+    speedDrawing = true;
+    lastSentSpeedText = speedText;
+    lastSpeedSentAt = Date.now();
     try {
-      await enqueueImageUpdate(() =>
-        bridge.updateImageRawData(
+      const pngBytes = await renderSpeedPngBytes(speedText);
+      if (pngBytes.length > 0) {
+        await bridge.updateImageRawData(
           new ImageRawDataUpdate({
             containerID: 4,
             containerName: 'speed-container',
             imageData: pngBytes,
           })
-        )
-      );
+        );
+      }
     } catch (err) {
       console.warn('[Speed] Image update failed:', err);
+    } finally {
+      speedDrawing = false;
+      const next = pendingSpeedText;
+      pendingSpeedText = null;
+      if (next && next !== lastSentSpeedText) {
+        void pushSpeedPng(next, false);
+      }
     }
   };
 
   const pushMapPng = async (pngBytes: number[]) => {
     if (pngBytes.length === 0) return;
+
+    if (mapSending) {
+      pendingMapPng = pngBytes;
+      return;
+    }
+
+    mapSending = true;
     try {
-      await enqueueImageUpdate(() =>
-        bridge.updateImageRawData(
-          new ImageRawDataUpdate({
-            containerID: 5,
-            containerName: 'map-container',
-            imageData: pngBytes,
-          })
-        )
+      await bridge.updateImageRawData(
+        new ImageRawDataUpdate({
+          containerID: 5,
+          containerName: 'map-container',
+          imageData: pngBytes,
+        })
       );
     } catch (err) {
       console.warn('[Map] Image update failed:', err);
+    } finally {
+      mapSending = false;
+      const next = pendingMapPng;
+      pendingMapPng = null;
+      if (next) {
+        void pushMapPng(next);
+      }
     }
   };
 
@@ -237,8 +286,8 @@ async function main() {
         mapStatusText = updated.roads.length > 0 ? '' : '0 ROADS';
         const afterKey = buildMapRenderKey(lat, lon, updated.roads.length, mapStatusText);
         if (afterKey !== lastRenderedKey) {
-          await pushMapPng(await renderRoadLinesPngBytes(lat, lon, updated.roads, mapStatusText));
           lastRenderedKey = afterKey;
+          void pushMapPng(await renderRoadLinesPngBytes(lat, lon, updated.roads, mapStatusText));
         }
       } else if (fetched !== null && fetched.length === 0 && getMemoryCacheSize() === 0) {
         mapStatusText = '0 ROADS';
@@ -251,22 +300,26 @@ async function main() {
   };
 
   const maybeUpdateMap = async (lat: number, lon: number) => {
-    if (isRenderingMap) return;
-    const now = Date.now();
-    const isFirst = lastMapLat === null || lastMapLon === null;
-    if (!isFirst && (calcDistanceMeters(lastMapLat!, lastMapLon!, lat, lon) < 2 || now - lastMapRenderTime < 500)) {
+    if (mapComputing) {
+      pendingMapPos = { lat, lon };
       return;
     }
 
-    isRenderingMap = true;
+    const now = Date.now();
+    const isFirst = lastMapLat === null || lastMapLon === null;
+    if (!isFirst && (calcDistanceMeters(lastMapLat!, lastMapLon!, lat, lon) < 2 || now - lastMapRenderTime < MAP_COOLDOWN_MS)) {
+      return;
+    }
+
+    mapComputing = true;
     try {
       const { roads, missingCells } = collectCachedRoadsAround(lat, lon);
       mapStatusText = roads.length > 0 ? '' : missingCells.length > 0 ? 'LOADING...' : '0 ROADS';
 
       const key = buildMapRenderKey(lat, lon, roads.length, mapStatusText);
       if (key !== lastRenderedKey) {
-        await pushMapPng(await renderRoadLinesPngBytes(lat, lon, roads, mapStatusText));
         lastRenderedKey = key;
+        void pushMapPng(await renderRoadLinesPngBytes(lat, lon, roads, mapStatusText));
       }
 
       lastMapLat = lat;
@@ -275,7 +328,12 @@ async function main() {
 
       if (missingCells.length > 0) void prefetchMissingCells(lat, lon, missingCells);
     } finally {
-      isRenderingMap = false;
+      mapComputing = false;
+      const nextPos = pendingMapPos;
+      pendingMapPos = null;
+      if (nextPos) {
+        void maybeUpdateMap(nextPos.lat, nextPos.lon);
+      }
     }
   };
 
@@ -299,6 +357,10 @@ async function main() {
       { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 }
     );
   }
+
+  const speedPollInterval = setInterval(() => {
+    void pushSpeedPng(resolveAgileSpeedText());
+  }, 16);
 
   const clockInterval = setInterval(() => {
     const now = new Date();
@@ -327,6 +389,11 @@ async function main() {
 
   const cleanupOnUnload = () => {
     persistAll();
+    if (speedRetryTimer !== null) {
+      clearTimeout(speedRetryTimer);
+      speedRetryTimer = null;
+    }
+    clearInterval(speedPollInterval);
     clearInterval(clockInterval);
     if (geoWatchId !== null && 'geolocation' in navigator) {
       navigator.geolocation.clearWatch(geoWatchId);
