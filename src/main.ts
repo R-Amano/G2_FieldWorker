@@ -31,9 +31,7 @@ import {
 const inflightCells = new Set<string>();
 
 let currentMemo = '';
-let currentSpeedText = '-- km/h';
 let lastSentSpeedText = '';
-let lastSpeedPushAt = 0;
 let lastExitDialogAt = 0;
 let initStarted = false;
 
@@ -93,6 +91,11 @@ async function main() {
   currentMemo = await readStorage(storageBridge, 'even-g2-memo');
   await hydrateMapCache(storageBridge);
 
+  const persistAll = () => {
+    void writeStorage(storageBridge, 'even-g2-memo', currentMemo);
+    void persistMapCache(storageBridge);
+  };
+
   const inputEl = document.getElementById('memo-input') as HTMLTextAreaElement | null;
   const sendBtn = document.getElementById('memo-send') as HTMLButtonElement | null;
   if (inputEl) inputEl.value = currentMemo;
@@ -149,7 +152,7 @@ async function main() {
       imageObject: [
         new ImageContainerProperty({
           xPosition: 0,
-          yPosition: 235,
+          yPosition: 230,
           width: 176,
           height: 76,
           containerID: 4,
@@ -168,22 +171,14 @@ async function main() {
   );
 
   let imageSendChain: Promise<void> = Promise.resolve();
-
   const enqueueImageUpdate = (task: () => Promise<unknown>): Promise<void> => {
-    imageSendChain = imageSendChain
-      .then(async () => {
-        await task();
-      })
-      .catch(() => { });
+    imageSendChain = imageSendChain.then(async () => { await task(); }).catch(() => { });
     return imageSendChain;
   };
 
   const pushSpeedPng = async (speedText: string, force = false) => {
-    const now = Date.now();
-    if (!force) {
-      if (speedText === lastSentSpeedText) return;
-      if (now - lastSpeedPushAt < 500) return;
-    }
+    if (!force && speedText === lastSentSpeedText) return;
+    lastSentSpeedText = speedText;
 
     const pngBytes = await renderSpeedPngBytes(speedText);
     if (pngBytes.length === 0) return;
@@ -197,8 +192,6 @@ async function main() {
           })
         )
       );
-      lastSentSpeedText = speedText;
-      lastSpeedPushAt = Date.now();
     } catch (err) {
       console.warn('[Speed] Image update failed:', err);
     }
@@ -221,7 +214,7 @@ async function main() {
     }
   };
 
-  await pushSpeedPng(currentSpeedText, true);
+  await pushSpeedPng('-- km/h', true);
   await pushMapPng(await renderRoadLinesPngBytes(null, null, [], mapStatusText));
 
   const prefetchMissingCells = async (
@@ -230,10 +223,9 @@ async function main() {
     missingCells: Array<{ key: string; center: LatLon }>
   ) => {
     const currentKey = getCellKey(lat, lon);
-    const ordered = [...missingCells].sort((a, b) =>
-      a.key === currentKey ? -1 : b.key === currentKey ? 1 : 0
-    );
-    const target = ordered.find((c) => !inflightCells.has(c.key));
+    const target = [...missingCells]
+      .sort((a, b) => (a.key === currentKey ? -1 : b.key === currentKey ? 1 : 0))
+      .find((c) => !inflightCells.has(c.key));
     if (!target) return;
 
     inflightCells.add(target.key);
@@ -245,9 +237,7 @@ async function main() {
         mapStatusText = updated.roads.length > 0 ? '' : '0 ROADS';
         const afterKey = buildMapRenderKey(lat, lon, updated.roads.length, mapStatusText);
         if (afterKey !== lastRenderedKey) {
-          await pushMapPng(
-            await renderRoadLinesPngBytes(lat, lon, updated.roads, mapStatusText)
-          );
+          await pushMapPng(await renderRoadLinesPngBytes(lat, lon, updated.roads, mapStatusText));
           lastRenderedKey = afterKey;
         }
       } else if (fetched !== null && fetched.length === 0 && getMemoryCacheSize() === 0) {
@@ -264,10 +254,9 @@ async function main() {
     if (isRenderingMap) return;
     const now = Date.now();
     const isFirst = lastMapLat === null || lastMapLon === null;
-    const movedEnough = !isFirst && calcDistanceMeters(lastMapLat!, lastMapLon!, lat, lon) >= 2;
-    const timeEnough = now - lastMapRenderTime >= 1000;
-
-    if (!isFirst && (!movedEnough || !timeEnough)) return;
+    if (!isFirst && (calcDistanceMeters(lastMapLat!, lastMapLon!, lat, lon) < 2 || now - lastMapRenderTime < 500)) {
+      return;
+    }
 
     isRenderingMap = true;
     try {
@@ -284,9 +273,7 @@ async function main() {
       lastMapLon = lon;
       lastMapRenderTime = Date.now();
 
-      if (missingCells.length > 0) {
-        void prefetchMissingCells(lat, lon, missingCells);
-      }
+      if (missingCells.length > 0) void prefetchMissingCells(lat, lon, missingCells);
     } finally {
       isRenderingMap = false;
     }
@@ -298,25 +285,17 @@ async function main() {
 
   const handleLocationInput = (loc: unknown) => {
     const pos = extractLatLon(loc);
-    currentSpeedText = resolveAgileSpeedText(loc, pos);
-    void pushSpeedPng(currentSpeedText);
-
+    void pushSpeedPng(resolveAgileSpeedText(loc, pos));
     if (pos) void maybeUpdateMap(pos.lat, pos.lon);
   };
 
-  bridge.onAppLocationChanged((loc) => {
-    handleLocationInput(loc);
-  });
+  bridge.onAppLocationChanged(handleLocationInput);
 
   let geoWatchId: number | null = null;
   if ('geolocation' in navigator) {
     geoWatchId = navigator.geolocation.watchPosition(
-      (position) => {
-        handleLocationInput(position);
-      },
-      () => {
-        // SDKストリーム側で継続するため無視
-      },
+      handleLocationInput,
+      () => { },
       { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 }
     );
   }
@@ -341,15 +320,13 @@ async function main() {
 
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'visible') {
-      void writeStorage(storageBridge, 'even-g2-memo', currentMemo);
-      void persistMapCache(storageBridge);
+      persistAll();
       rearmLocationStream();
     }
   };
 
   const cleanupOnUnload = () => {
-    void writeStorage(storageBridge, 'even-g2-memo', currentMemo);
-    void persistMapCache(storageBridge);
+    persistAll();
     clearInterval(clockInterval);
     if (geoWatchId !== null && 'geolocation' in navigator) {
       navigator.geolocation.clearWatch(geoWatchId);
@@ -368,8 +345,7 @@ async function main() {
       const now = Date.now();
       if (now - lastExitDialogAt < 800) return;
       lastExitDialogAt = now;
-      void writeStorage(storageBridge, 'even-g2-memo', currentMemo);
-      void persistMapCache(storageBridge);
+      persistAll();
       void bridge.shutDownPageContainer?.(1).catch((err: unknown) => {
         console.warn('[Exit] shutDownPageContainer(1) failed:', err);
       });
