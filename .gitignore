@@ -1,3 +1,4 @@
+Ignore fwg2.ehpk
 # Logs
 logs
 *.log
@@ -22,4 +23,3 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-*.ehpk
