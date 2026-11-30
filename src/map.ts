@@ -6,6 +6,9 @@ const OVERPASS_ENDPOINTS = [
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
 
+const PLAYER_X = 50;
+const PLAYER_Y = 72;
+
 let mapCanvas: HTMLCanvasElement | null = null;
 let mapCtx: CanvasRenderingContext2D | null = null;
 
@@ -157,7 +160,7 @@ export async function renderRoadLinesPngBytes(
   const sin = shouldRotate ? Math.sin(rotRad) : 0;
 
   if (lat !== null && lon !== null && roads.length > 0) {
-    const viewRadiusMeters = 120;
+    const viewRadiusMeters = 100;
     const lonScale = 111320 * Math.cos((lat * Math.PI) / 180) * (50 / viewRadiusMeters);
     const latScale = 111320 * (50 / viewRadiusMeters);
 
@@ -170,15 +173,15 @@ export async function renderRoadLinesPngBytes(
       let anyNearViewport = false;
 
       for (const pt of road.points) {
-        const rawX = 50 + (pt.lon - lon) * lonScale;
-        const rawY = 50 + (lat - pt.lat) * latScale;
+        const rawX = PLAYER_X + (pt.lon - lon) * lonScale;
+        const rawY = PLAYER_Y + (lat - pt.lat) * latScale;
         let x = rawX;
         let y = rawY;
         if (shouldRotate) {
-          const dx = rawX - 50;
-          const dy = rawY - 50;
-          x = 50 + dx * cos - dy * sin;
-          y = 50 + dx * sin + dy * cos;
+          const dx = rawX - PLAYER_X;
+          const dy = rawY - PLAYER_Y;
+          x = PLAYER_X + dx * cos - dy * sin;
+          y = PLAYER_Y + dx * sin + dy * cos;
         }
         pts.push({ x, y });
         if (x >= -40 && x <= 140 && y >= -40 && y <= 140) {
@@ -225,11 +228,11 @@ export async function renderRoadLinesPngBytes(
   ctx.setLineDash([]);
   ctx.fillStyle = '#000000';
   ctx.beginPath();
-  ctx.arc(50, 50, 5, 0, Math.PI * 2);
+  ctx.arc(PLAYER_X, PLAYER_Y, 5, 0, Math.PI * 2);
   ctx.fill();
   ctx.fillStyle = '#FFFFFF';
   ctx.beginPath();
-  ctx.arc(50, 50, 3, 0, Math.PI * 2);
+  ctx.arc(PLAYER_X, PLAYER_Y, 3, 0, Math.PI * 2);
   ctx.fill();
 
   return canvasToPngBytes(mapCanvas);
