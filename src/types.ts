@@ -5,6 +5,7 @@ export interface LatLon {
 
 export interface RoadWay {
   highway: string;
+  kind?: 'road' | 'railway';
   points: LatLon[];
 }
 

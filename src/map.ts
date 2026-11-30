@@ -43,6 +43,16 @@ export function extractLatLon(loc: unknown): LatLon | null {
   return null;
 }
 
+export function calcBearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const r1 = (lat1 * Math.PI) / 180;
+  const r2 = (lat2 * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const y = Math.sin(dLon) * Math.cos(r2);
+  const x = Math.cos(r1) * Math.sin(r2) - Math.sin(r1) * Math.cos(r2) * Math.cos(dLon);
+  const deg = (Math.atan2(y, x) * 180) / Math.PI;
+  return ((deg % 360) + 360) % 360;
+}
+
 export function calcDistanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLon = ((lon2 - lon1) * Math.PI) / 180;
@@ -60,7 +70,7 @@ function parseOverpassRoads(json: unknown): RoadWay[] {
     elements?: Array<{
       type?: unknown;
       geometry?: Array<{ lat?: unknown; lon?: unknown }>;
-      tags?: { highway?: unknown };
+      tags?: { highway?: unknown; railway?: unknown };
     }>;
   };
   for (const el of data?.elements ?? []) {
@@ -72,10 +82,19 @@ function parseOverpassRoads(json: unknown): RoadWay[] {
         }
       }
       if (points.length >= 2) {
-        roads.push({
-          highway: String(el.tags?.highway ?? 'residential'),
-          points,
-        });
+        if (el.tags?.railway) {
+          roads.push({
+            highway: String(el.tags.railway),
+            kind: 'railway',
+            points,
+          });
+        } else {
+          roads.push({
+            highway: String(el.tags?.highway ?? 'residential'),
+            kind: 'road',
+            points,
+          });
+        }
       }
     }
   }
@@ -93,7 +112,7 @@ async function fetchWithTimeout(url: string, init: RequestInit): Promise<Respons
 }
 
 export async function fetchNearbyRoads(lat: number, lon: number): Promise<RoadWay[] | null> {
-  const query = `[out:json][timeout:6];way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)$"](around:600,${lat},${lon});out geom;`;
+  const query = `[out:json][timeout:6];(way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)$"](around:600,${lat},${lon});way["railway"~"^(rail|subway|light_rail|tram)$"](around:600,${lat},${lon}););out geom;`;
   const encoded = encodeURIComponent(query);
 
   for (const endpoint of OVERPASS_ENDPOINTS) {
@@ -123,7 +142,8 @@ export async function renderRoadLinesPngBytes(
   lat: number | null,
   lon: number | null,
   roads: RoadWay[],
-  statusText: string
+  statusText: string,
+  headingDeg = 0
 ): Promise<number[]> {
   const ctx = getMapContext();
   if (!ctx || !mapCanvas) return [];
@@ -131,34 +151,70 @@ export async function renderRoadLinesPngBytes(
   ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, 100, 100);
 
+  const shouldRotate = Math.abs(headingDeg) > 0.01;
+  const rotRad = (-headingDeg * Math.PI) / 180;
+  const cos = shouldRotate ? Math.cos(rotRad) : 1;
+  const sin = shouldRotate ? Math.sin(rotRad) : 0;
+
   if (lat !== null && lon !== null && roads.length > 0) {
-    const lonScale = 111320 * Math.cos((lat * Math.PI) / 180) * (50 / 160);
-    const latScale = 111320 * (50 / 160);
+    const viewRadiusMeters = 120;
+    const lonScale = 111320 * Math.cos((lat * Math.PI) / 180) * (50 / viewRadiusMeters);
+    const latScale = 111320 * (50 / viewRadiusMeters);
 
     ctx.strokeStyle = '#FFFFFF';
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
     for (const road of roads) {
-      const pts = road.points.map((pt) => ({
-        x: 50 + (pt.lon - lon) * lonScale,
-        y: 50 + (lat - pt.lat) * latScale,
-      }));
-      if (!pts.some((p) => p.x >= -40 && p.x <= 140 && p.y >= -40 && p.y <= 140)) continue;
+      const pts: Array<{ x: number; y: number }> = [];
+      let anyNearViewport = false;
 
-      ctx.lineWidth =
-        road.highway === 'motorway' || road.highway === 'trunk' || road.highway === 'primary'
-          ? 3
-          : road.highway === 'secondary' || road.highway === 'tertiary'
-            ? 2
-            : 1.3;
-
-      ctx.beginPath();
-      for (let i = 0; i < pts.length; i++) {
-        if (i === 0) ctx.moveTo(pts[i].x, pts[i].y);
-        else ctx.lineTo(pts[i].x, pts[i].y);
+      for (const pt of road.points) {
+        const rawX = 50 + (pt.lon - lon) * lonScale;
+        const rawY = 50 + (lat - pt.lat) * latScale;
+        let x = rawX;
+        let y = rawY;
+        if (shouldRotate) {
+          const dx = rawX - 50;
+          const dy = rawY - 50;
+          x = 50 + dx * cos - dy * sin;
+          y = 50 + dx * sin + dy * cos;
+        }
+        pts.push({ x, y });
+        if (x >= -40 && x <= 140 && y >= -40 && y <= 140) {
+          anyNearViewport = true;
+        }
       }
-      ctx.stroke();
+
+      if (!anyNearViewport || pts.length < 2) continue;
+
+      if (road.kind === 'railway') {
+        ctx.save();
+        ctx.setLineDash([4, 2]);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.setLineDash([]);
+        ctx.lineWidth =
+          road.highway === 'motorway' || road.highway === 'trunk' || road.highway === 'primary'
+            ? 3
+            : road.highway === 'secondary' || road.highway === 'tertiary'
+              ? 2
+              : 1.3;
+
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+        ctx.stroke();
+      }
     }
   } else if (statusText) {
     ctx.fillStyle = '#FFFFFF';
@@ -166,6 +222,7 @@ export async function renderRoadLinesPngBytes(
     ctx.fillText(statusText, 6, 14);
   }
 
+  ctx.setLineDash([]);
   ctx.fillStyle = '#000000';
   ctx.beginPath();
   ctx.arc(50, 50, 5, 0, Math.PI * 2);
@@ -182,7 +239,9 @@ export function buildMapRenderKey(
   lat: number,
   lon: number,
   roadCount: number,
-  statusText: string
+  statusText: string,
+  headingDeg = 0
 ): string {
-  return `${Math.round(lat * 100000)}:${Math.round(lon * 100000)}:${roadCount}:${statusText}`;
+  const roundedHeading = Math.round(headingDeg / 2) * 2;
+  return `${Math.round(lat * 100000)}:${Math.round(lon * 100000)}:${roadCount}:${statusText}:${roundedHeading}`;
 }

@@ -16,6 +16,8 @@
       --accent: #38bdf8;
       --accent-hover: #0ea5e9;
       --accent-text: #082f49;
+      --danger: #ef4444;
+      --danger-hover: #dc2626;
     }
 
     * {
@@ -110,6 +112,35 @@
     #memo-send:active {
       transform: scale(0.99);
     }
+
+    #cache-clear {
+      width: 100%;
+      padding: 10px 16px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: transparent;
+      color: var(--danger);
+      font-size: 0.92rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+    }
+
+    #cache-clear:hover {
+      background: rgba(239, 68, 68, 0.12);
+      border-color: var(--danger-hover);
+    }
+
+    #cache-clear:active {
+      transform: scale(0.99);
+    }
+
+    .app-footer {
+      margin: 0;
+      font-size: 0.74rem;
+      line-height: 1.5;
+      color: var(--muted);
+    }
   </style>
 </head>
 
@@ -121,6 +152,7 @@
     </div>
     <textarea id="memo-input" rows="4" placeholder="グラスに表示するメモを入力"></textarea>
     <button id="memo-send" type="button">グラスに反映</button>
+    <button id="cache-clear" type="button">地図キャッシュを削除</button>
     <p class="app-footer">
       周辺道路データは Overpass API を通じて OpenStreetMap から取得しています。<br />
       地図データ &copy; OpenStreetMap contributors（ODbL）

@@ -10,6 +10,7 @@ import {
 } from '@evenrealities/even_hub_sdk';
 import type { BridgeStorageLike, LatLon } from './types';
 import {
+  clearMapCache,
   collectCachedRoadsAround,
   getCellKey,
   getMemoryCacheSize,
@@ -19,9 +20,10 @@ import {
   readStorage,
   writeStorage,
 } from './storage';
-import { renderSpeedPngBytes, resolveAgileSpeedText } from './speed';
+import { resolveAgileSpeedText } from './speed';
 import {
   buildMapRenderKey,
+  calcBearingDeg,
   calcDistanceMeters,
   extractLatLon,
   fetchNearbyRoads,
@@ -30,12 +32,16 @@ import {
 
 const SPEED_COOLDOWN_MS = 100;
 const MAP_COOLDOWN_MS = 500;
+const SPEED_POLL_MS = 25;
+const HEADING_UPDATE_THRESHOLD_DEG = 5;
+const MIN_BEARING_MOVE_METERS = 3;
+const HEADING_SMOOTH_FACTOR = 0.45;
 const inflightCells = new Set<string>();
 
 let currentMemo = '';
 let lastSentSpeedText = '';
 let lastSpeedSentAt = 0;
-let speedDrawing = false;
+let speedUpdating = false;
 let pendingSpeedText: string | null = null;
 let lastExitDialogAt = 0;
 let initStarted = false;
@@ -50,20 +56,14 @@ let pendingMapPos: LatLon | null = null;
 let mapSending = false;
 let pendingMapPng: number[] | null = null;
 
-function formatReiwa(date: Date): string {
-  const year = date.getFullYear();
-  const month = date.getMonth() + 1;
-  if (year < 2019 || (year === 2019 && month < 5)) return `${year}年`;
-  const reiwa = year - 2018;
-  return reiwa === 1 ? '令和元年' : `令和 ${reiwa} 年`;
-}
+// 進行方向を計算するための直前座標と、目標方位角／表示用補間方位角
+let lastBearingPos: LatLon | null = null;
+let targetHeadingDeg = 0;
+let confirmedHeadingDeg = 0;
 
 function getDateText(now = new Date()): string {
   const days = ['日', '月', '火', '水', '木', '金', '土'];
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${formatReiwa(now)} ${y}/${m}/${d} (${days[now.getDay()]})`;
+  return `${now.getMonth() + 1}月${now.getDate()}日(${days[now.getDay()]})`;
 }
 
 function getTimeText(now = new Date()): string {
@@ -89,6 +89,22 @@ function isDoubleTapEvent(event: unknown): boolean {
   );
 }
 
+function normalizeDeg(deg: number): number {
+  return ((deg % 360) + 360) % 360;
+}
+
+// 符号付き最短角差（-180 〜 +180）
+function signedAngleDiffDeg(fromDeg: number, toDeg: number): number {
+  const diff = (normalizeDeg(toDeg) - normalizeDeg(fromDeg) + 540) % 360 - 180;
+  return diff;
+}
+
+function stepSmoothHeading(currentDeg: number, goalDeg: number, factor: number): number {
+  const delta = signedAngleDiffDeg(currentDeg, goalDeg);
+  if (Math.abs(delta) < 1.5) return normalizeDeg(goalDeg);
+  return normalizeDeg(currentDeg + delta * factor);
+}
+
 async function main() {
   if (initStarted) return;
   initStarted = true;
@@ -106,6 +122,7 @@ async function main() {
 
   const inputEl = document.getElementById('memo-input') as HTMLTextAreaElement | null;
   const sendBtn = document.getElementById('memo-send') as HTMLButtonElement | null;
+  const clearBtn = document.getElementById('cache-clear') as HTMLButtonElement | null;
   if (inputEl) inputEl.value = currentMemo;
 
   sendBtn?.addEventListener('click', () => {
@@ -156,16 +173,20 @@ async function main() {
           content: currentMemo,
           isEventCapture: 1,
         }),
-      ],
-      imageObject: [
-        new ImageContainerProperty({
-          xPosition: 0,
-          yPosition: 230,
-          width: 176,
-          height: 76,
+        new TextContainerProperty({
+          xPosition: 10,
+          yPosition: 185,
+          width: 100,
+          height: 30,
           containerID: 4,
           containerName: 'speed-container',
+          content: ' -- km/h',
+          isEventCapture: 0,
+          borderWidth: 1,
+          borderColor: 15,
         }),
+      ],
+      imageObject: [
         new ImageContainerProperty({
           xPosition: 476,
           yPosition: 188,
@@ -180,8 +201,8 @@ async function main() {
 
   let speedRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const pushSpeedPng = async (speedText: string, force = false) => {
-    if (!force && speedText === lastSentSpeedText && !speedDrawing) return;
+  const pushSpeedText = async (speedText: string, force = false) => {
+    if (!force && speedText === lastSentSpeedText && !speedUpdating) return;
 
     const now = Date.now();
     const remaining = SPEED_COOLDOWN_MS - (now - lastSpeedSentAt);
@@ -192,13 +213,13 @@ async function main() {
           speedRetryTimer = null;
           const next = pendingSpeedText;
           pendingSpeedText = null;
-          if (next) void pushSpeedPng(next, false);
+          if (next) void pushSpeedText(next, false);
         }, remaining);
       }
       return;
     }
 
-    if (speedDrawing) {
+    if (speedUpdating) {
       pendingSpeedText = speedText;
       return;
     }
@@ -208,28 +229,25 @@ async function main() {
       speedRetryTimer = null;
     }
 
-    speedDrawing = true;
+    speedUpdating = true;
     lastSentSpeedText = speedText;
     lastSpeedSentAt = Date.now();
     try {
-      const pngBytes = await renderSpeedPngBytes(speedText);
-      if (pngBytes.length > 0) {
-        await bridge.updateImageRawData(
-          new ImageRawDataUpdate({
-            containerID: 4,
-            containerName: 'speed-container',
-            imageData: pngBytes,
-          })
-        );
-      }
+      await bridge.textContainerUpgrade(
+        new TextContainerUpgrade({
+          containerID: 4,
+          containerName: 'speed-container',
+          content: speedText,
+        })
+      );
     } catch (err) {
-      console.warn('[Speed] Image update failed:', err);
+      console.warn('[Speed] Text update failed:', err);
     } finally {
-      speedDrawing = false;
+      speedUpdating = false;
       const next = pendingSpeedText;
       pendingSpeedText = null;
       if (next && next !== lastSentSpeedText) {
-        void pushSpeedPng(next, false);
+        void pushSpeedText(next, false);
       }
     }
   };
@@ -244,13 +262,16 @@ async function main() {
 
     mapSending = true;
     try {
-      await bridge.updateImageRawData(
+      const status = await bridge.updateImageRawData(
         new ImageRawDataUpdate({
           containerID: 5,
           containerName: 'map-container',
           imageData: pngBytes,
         })
       );
+      if (typeof status === 'string' && status !== 'success') {
+        console.warn('[Map] Image update status:', status);
+      }
     } catch (err) {
       console.warn('[Map] Image update failed:', err);
     } finally {
@@ -263,8 +284,38 @@ async function main() {
     }
   };
 
-  await pushSpeedPng('-- km/h', true);
-  await pushMapPng(await renderRoadLinesPngBytes(null, null, [], mapStatusText));
+  await pushSpeedText(' -- km/h', true);
+  await pushMapPng(await renderRoadLinesPngBytes(null, null, [], mapStatusText, confirmedHeadingDeg));
+
+  clearBtn?.addEventListener('click', () => {
+    if (!clearBtn) return;
+    clearBtn.disabled = true;
+    void (async () => {
+      try {
+        await clearMapCache(storageBridge);
+        inflightCells.clear();
+        lastMapLat = null;
+        lastMapLon = null;
+        lastBearingPos = null;
+        lastMapRenderTime = 0;
+        lastRenderedKey = '';
+        pendingMapPos = null;
+        mapStatusText = 'WAIT GPS';
+        await pushMapPng(
+          await renderRoadLinesPngBytes(null, null, [], mapStatusText, confirmedHeadingDeg)
+        );
+        clearBtn.textContent = '地図キャッシュを削除しました';
+      } catch (err) {
+        console.warn('[Cache] Clear failed:', err);
+        clearBtn.textContent = '削除に失敗しました';
+      } finally {
+        setTimeout(() => {
+          clearBtn.textContent = '地図キャッシュを削除';
+          clearBtn.disabled = false;
+        }, 1500);
+      }
+    })();
+  });
 
   const prefetchMissingCells = async (
     lat: number,
@@ -284,10 +335,18 @@ async function main() {
         putMemoryCell(storageBridge, target.key, target.center.lat, target.center.lon, fetched);
         const updated = collectCachedRoadsAround(lat, lon);
         mapStatusText = updated.roads.length > 0 ? '' : '0 ROADS';
-        const afterKey = buildMapRenderKey(lat, lon, updated.roads.length, mapStatusText);
+        const afterKey = buildMapRenderKey(
+          lat,
+          lon,
+          updated.roads.length,
+          mapStatusText,
+          confirmedHeadingDeg
+        );
         if (afterKey !== lastRenderedKey) {
           lastRenderedKey = afterKey;
-          void pushMapPng(await renderRoadLinesPngBytes(lat, lon, updated.roads, mapStatusText));
+          void pushMapPng(
+            await renderRoadLinesPngBytes(lat, lon, updated.roads, mapStatusText, confirmedHeadingDeg)
+          );
         }
       } else if (fetched !== null && fetched.length === 0 && getMemoryCacheSize() === 0) {
         mapStatusText = '0 ROADS';
@@ -299,7 +358,7 @@ async function main() {
     }
   };
 
-  const maybeUpdateMap = async (lat: number, lon: number) => {
+  const maybeUpdateMap = async (lat: number, lon: number, forceByHeading = false) => {
     if (mapComputing) {
       pendingMapPos = { lat, lon };
       return;
@@ -307,19 +366,39 @@ async function main() {
 
     const now = Date.now();
     const isFirst = lastMapLat === null || lastMapLon === null;
-    if (!isFirst && (calcDistanceMeters(lastMapLat!, lastMapLon!, lat, lon) < 2 || now - lastMapRenderTime < MAP_COOLDOWN_MS)) {
+    const movedEnough = isFirst || calcDistanceMeters(lastMapLat!, lastMapLon!, lat, lon) >= 2;
+    const cooldownPassed = isFirst || now - lastMapRenderTime >= MAP_COOLDOWN_MS;
+
+    if (!cooldownPassed || (!movedEnough && !forceByHeading)) {
       return;
     }
 
     mapComputing = true;
     try {
+      const nextSmoothed = stepSmoothHeading(
+        confirmedHeadingDeg,
+        targetHeadingDeg,
+        HEADING_SMOOTH_FACTOR
+      );
+      if (Math.abs(signedAngleDiffDeg(confirmedHeadingDeg, nextSmoothed)) >= 1) {
+        confirmedHeadingDeg = nextSmoothed;
+      }
+
       const { roads, missingCells } = collectCachedRoadsAround(lat, lon);
       mapStatusText = roads.length > 0 ? '' : missingCells.length > 0 ? 'LOADING...' : '0 ROADS';
 
-      const key = buildMapRenderKey(lat, lon, roads.length, mapStatusText);
+      const key = buildMapRenderKey(
+        lat,
+        lon,
+        roads.length,
+        mapStatusText,
+        confirmedHeadingDeg
+      );
       if (key !== lastRenderedKey) {
         lastRenderedKey = key;
-        void pushMapPng(await renderRoadLinesPngBytes(lat, lon, roads, mapStatusText));
+        void pushMapPng(
+          await renderRoadLinesPngBytes(lat, lon, roads, mapStatusText, confirmedHeadingDeg)
+        );
       }
 
       lastMapLat = lat;
@@ -332,19 +411,56 @@ async function main() {
       const nextPos = pendingMapPos;
       pendingMapPos = null;
       if (nextPos) {
-        void maybeUpdateMap(nextPos.lat, nextPos.lon);
+        void maybeUpdateMap(nextPos.lat, nextPos.lon, false);
       }
     }
   };
 
-  const rearmLocationStream = () => {
-    void bridge.startAppLocationUpdates({ accuracy: AppLocationAccuracy.High });
+  const acceptConfirmedHeading = (nextDeg: number) => {
+    const normalized = normalizeDeg(nextDeg);
+    if (Math.abs(signedAngleDiffDeg(targetHeadingDeg, normalized)) >= HEADING_UPDATE_THRESHOLD_DEG) {
+      targetHeadingDeg = normalized;
+      if (lastMapLat !== null && lastMapLon !== null) {
+        void maybeUpdateMap(lastMapLat, lastMapLon, true);
+      }
+    }
+  };
+
+  const rearmLocation = () => {
+    void bridge.startAppLocationUpdates({
+      accuracy: AppLocationAccuracy.High,
+      intervalMs: 500,
+      distanceFilter: 2,
+    });
   };
 
   const handleLocationInput = (loc: unknown) => {
     const pos = extractLatLon(loc);
-    void pushSpeedPng(resolveAgileSpeedText(loc, pos));
-    if (pos) void maybeUpdateMap(pos.lat, pos.lon);
+    void pushSpeedText(resolveAgileSpeedText(loc, pos));
+
+    if (pos) {
+      if (!lastBearingPos) {
+        lastBearingPos = pos;
+      } else {
+        const movedMeters = calcDistanceMeters(
+          lastBearingPos.lat,
+          lastBearingPos.lon,
+          pos.lat,
+          pos.lon
+        );
+        if (movedMeters >= MIN_BEARING_MOVE_METERS) {
+          const bearing = calcBearingDeg(
+            lastBearingPos.lat,
+            lastBearingPos.lon,
+            pos.lat,
+            pos.lon
+          );
+          lastBearingPos = pos;
+          acceptConfirmedHeading(bearing);
+        }
+      }
+      void maybeUpdateMap(pos.lat, pos.lon, false);
+    }
   };
 
   bridge.onAppLocationChanged(handleLocationInput);
@@ -359,23 +475,21 @@ async function main() {
   }
 
   const speedPollInterval = setInterval(() => {
-    void pushSpeedPng(resolveAgileSpeedText());
-  }, 16);
+    void pushSpeedText(resolveAgileSpeedText());
+  }, SPEED_POLL_MS);
+
+  const smoothHeadingInterval = setInterval(() => {
+    if (lastMapLat === null || lastMapLon === null) return;
+    if (Math.abs(signedAngleDiffDeg(confirmedHeadingDeg, targetHeadingDeg)) < 1.5) return;
+    void maybeUpdateMap(lastMapLat, lastMapLon, true);
+  }, MAP_COOLDOWN_MS);
 
   const clockInterval = setInterval(() => {
-    const now = new Date();
-    void bridge.textContainerUpgrade(
-      new TextContainerUpgrade({
-        containerID: 1,
-        containerName: 'date-container',
-        content: getDateText(now),
-      })
-    );
     void bridge.textContainerUpgrade(
       new TextContainerUpgrade({
         containerID: 2,
         containerName: 'time-container',
-        content: getTimeText(now),
+        content: getTimeText(new Date()),
       })
     );
   }, 1000);
@@ -383,7 +497,7 @@ async function main() {
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'visible') {
       persistAll();
-      rearmLocationStream();
+      rearmLocation();
     }
   };
 
@@ -394,6 +508,7 @@ async function main() {
       speedRetryTimer = null;
     }
     clearInterval(speedPollInterval);
+    clearInterval(smoothHeadingInterval);
     clearInterval(clockInterval);
     if (geoWatchId !== null && 'geolocation' in navigator) {
       navigator.geolocation.clearWatch(geoWatchId);
@@ -403,7 +518,7 @@ async function main() {
   };
 
   document.addEventListener('visibilitychange', handleVisibilityChange);
-  window.addEventListener('pageshow', rearmLocationStream);
+  window.addEventListener('pageshow', rearmLocation);
   window.addEventListener('pagehide', cleanupOnUnload, { once: true });
   window.addEventListener('beforeunload', cleanupOnUnload, { once: true });
 
@@ -419,7 +534,7 @@ async function main() {
     }
   });
 
-  rearmLocationStream();
+  rearmLocation();
 }
 
 void main();

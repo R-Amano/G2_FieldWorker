@@ -67,6 +67,19 @@ export async function writeStorage(
   return readLocal(key) === value;
 }
 
+export async function clearMapCache(bridge: BridgeStorageLike): Promise<void> {
+  memoryCache.clear();
+  totalCacheBytes = 0;
+  removeLocal('even-g2-road-cache-v1');
+  try {
+    if (typeof bridge.setLocalStorage === 'function') {
+      await bridge.setLocalStorage('even-g2-road-cache-v1', '');
+    }
+  } catch {
+    // 制限時は無視
+  }
+}
+
 export function getCellKey(lat: number, lon: number): string {
   return `${Math.floor(lat / 0.01)}_${Math.floor(lon / 0.01)}`;
 }

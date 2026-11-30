@@ -36,7 +36,7 @@ function resetToZero(nowMs: number): string {
   samples.length = 0;
   lastSpeedKmh = 0;
   lastValidAt = nowMs;
-  return '0 km/h';
+  return ' 0 km/h';
 }
 
 function parseSdkSpeedKmh(loc: unknown): number | null {
@@ -90,13 +90,13 @@ export function resolveAgileSpeedText(loc?: unknown, pos: LatLon | null = null):
       return resetToZero(nowMs);
     }
     return lastSpeedKmh !== null && nowMs - lastValidAt < 600
-      ? `${Math.round(lastSpeedKmh)} km/h`
-      : '-- km/h';
+      ? ` ${Math.round(lastSpeedKmh)} km/h`
+      : ' -- km/h';
   }
 
   lastSpeedKmh = speedKmh;
   lastValidAt = nowMs;
-  return `${Math.round(speedKmh)} km/h`;
+  return ` ${Math.round(speedKmh)} km/h`;
 }
 
 export async function renderSpeedPngBytes(speedText: string): Promise<number[]> {
