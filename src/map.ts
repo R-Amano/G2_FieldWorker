@@ -141,6 +141,29 @@ export async function fetchNearbyRoads(lat: number, lon: number): Promise<RoadWa
   return null;
 }
 
+function buildRoadSignature(road: RoadWay): string {
+  const first = road.points[0];
+  const last = road.points[road.points.length - 1];
+  const fKey = `${Math.round(first.lat * 1e5)},${Math.round(first.lon * 1e5)}`;
+  const lKey = `${Math.round(last.lat * 1e5)},${Math.round(last.lon * 1e5)}`;
+  const forward = `${road.kind}|${road.highway}|${road.points.length}|${fKey}|${lKey}`;
+  const reverse = `${road.kind}|${road.highway}|${road.points.length}|${lKey}|${fKey}`;
+  return forward < reverse ? forward : reverse;
+}
+
+function dedupeRoads(roads: RoadWay[]): RoadWay[] {
+  const seen = new Set<string>();
+  const unique: RoadWay[] = [];
+  for (const road of roads) {
+    if (road.points.length < 2) continue;
+    const sig = buildRoadSignature(road);
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    unique.push(road);
+  }
+  return unique;
+}
+
 export async function renderRoadLinesPngBytes(
   lat: number | null,
   lon: number | null,
@@ -160,6 +183,7 @@ export async function renderRoadLinesPngBytes(
   const sin = shouldRotate ? Math.sin(rotRad) : 0;
 
   if (lat !== null && lon !== null && roads.length > 0) {
+    const uniqueRoads = dedupeRoads(roads);
     const viewRadiusMeters = 100;
     const lonScale = 111320 * Math.cos((lat * Math.PI) / 180) * (50 / viewRadiusMeters);
     const latScale = 111320 * (50 / viewRadiusMeters);
@@ -168,7 +192,7 @@ export async function renderRoadLinesPngBytes(
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    for (const road of roads) {
+    for (const road of uniqueRoads) {
       const pts: Array<{ x: number; y: number }> = [];
       let anyNearViewport = false;
 
@@ -193,8 +217,8 @@ export async function renderRoadLinesPngBytes(
 
       if (road.kind === 'railway') {
         ctx.save();
-        ctx.setLineDash([4, 2]);
-        ctx.lineWidth = 1.2;
+        ctx.globalAlpha = 0.3;
+        ctx.lineWidth = 0.3;
         ctx.beginPath();
         ctx.moveTo(pts[0].x, pts[0].y);
         for (let i = 1; i < pts.length; i++) {

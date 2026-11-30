@@ -132,6 +132,7 @@ export async function persistMapCache(bridge: BridgeStorageLike): Promise<void> 
       lon: round5(cell.lon),
       roads: cell.roads.map((r) => ({
         highway: r.highway,
+        kind: r.kind,
         points: r.points.map((p) => ({ lat: round5(p.lat), lon: round5(p.lon) })),
       })),
       updatedAt: cell.updatedAt,
@@ -170,13 +171,22 @@ export async function hydrateMapCache(bridge: BridgeStorageLike): Promise<void> 
 
     for (const cell of sorted) {
       if (memoryCache.has(cell.key)) continue;
-      const size = estimateRoadsBytes(cell.roads);
+      const normalizedRoads: RoadWay[] = cell.roads.map((r) => ({
+        highway: r.highway,
+        kind:
+          r.kind === 'railway' ||
+            ['rail', 'subway', 'light_rail', 'tram'].includes(String(r.highway))
+            ? 'railway'
+            : 'road',
+        points: Array.isArray(r.points) ? r.points : [],
+      }));
+      const size = estimateRoadsBytes(normalizedRoads);
       if (totalCacheBytes + size > 209715200) break;
       memoryCache.set(cell.key, {
         key: cell.key,
         lat: cell.lat,
         lon: cell.lon,
-        roads: cell.roads,
+        roads: normalizedRoads,
         byteSize: size,
         updatedAt: typeof cell.updatedAt === 'number' ? cell.updatedAt : Date.now(),
       });

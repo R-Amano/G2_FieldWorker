@@ -61,9 +61,19 @@ let lastBearingPos: LatLon | null = null;
 let targetHeadingDeg = 0;
 let confirmedHeadingDeg = 0;
 
-function getDateText(now = new Date()): string {
+// グラスのバッテリー残量（0〜100、未取得時は null）
+let glassesBatteryPercent: number | null = null;
+let lastSentDateText = '';
+let dateUpdating = false;
+
+function getDateText(now = new Date(), batteryPercent: number | null = glassesBatteryPercent): string {
   const days = ['日', '月', '火', '水', '木', '金', '土'];
-  return `${now.getMonth() + 1}月${now.getDate()}日(${days[now.getDay()]})`;
+  const base = `${now.getMonth() + 1}月${now.getDate()}日(${days[now.getDay()]})`;
+  if (batteryPercent === null || !Number.isFinite(batteryPercent)) {
+    return base;
+  }
+  const clamped = Math.max(0, Math.min(100, Math.round(batteryPercent)));
+  return `${base}\u3000${clamped}%`;
 }
 
 function getTimeText(now = new Date()): string {
@@ -71,6 +81,28 @@ function getTimeText(now = new Date()): string {
   const m = String(now.getMinutes()).padStart(2, '0');
   const s = String(now.getSeconds()).padStart(2, '0');
   return `${h}:${m}:${s}`;
+}
+
+function extractBatteryPercent(raw: unknown): number | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const candidates: unknown[] = [
+    obj.battery,
+    obj.batteryLevel,
+    obj.battery_level,
+    (obj.deviceInfo as Record<string, unknown> | undefined)?.battery,
+    (obj.status as Record<string, unknown> | undefined)?.battery,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c) && c >= 0 && c <= 100) {
+      return c;
+    }
+    if (typeof c === 'string' && c.trim() !== '') {
+      const n = Number(c.replace('%', '').trim());
+      if (Number.isFinite(n) && n >= 0 && n <= 100) return n;
+    }
+  }
+  return null;
 }
 
 function isDoubleTapEvent(event: unknown): boolean {
@@ -139,6 +171,9 @@ async function main() {
   });
 
   const now0 = new Date();
+  const initialDateText = getDateText(now0, glassesBatteryPercent);
+  lastSentDateText = initialDateText;
+
   await bridge.createStartUpPageContainer(
     new CreateStartUpPageContainer({
       containerTotalNum: 5,
@@ -150,7 +185,7 @@ async function main() {
           height: 52,
           containerID: 1,
           containerName: 'date-container',
-          content: getDateText(now0),
+          content: initialDateText,
           isEventCapture: 0,
         }),
         new TextContainerProperty({
@@ -198,6 +233,52 @@ async function main() {
       ],
     })
   );
+
+  const syncDateTextIfChanged = async (now = new Date(), force = false) => {
+    const nextText = getDateText(now, glassesBatteryPercent);
+    if (!force && (nextText === lastSentDateText || dateUpdating)) return;
+    dateUpdating = true;
+    lastSentDateText = nextText;
+    try {
+      await bridge.textContainerUpgrade(
+        new TextContainerUpgrade({
+          containerID: 1,
+          containerName: 'date-container',
+          content: nextText,
+        })
+      );
+    } catch (err) {
+      console.warn('[Date] Text update failed:', err);
+    } finally {
+      dateUpdating = false;
+    }
+  };
+
+  const applyBatteryPercent = (pct: number | null) => {
+    if (pct === null) return;
+    const rounded = Math.max(0, Math.min(100, Math.round(pct)));
+    if (rounded === glassesBatteryPercent) return;
+    glassesBatteryPercent = rounded;
+    void syncDateTextIfChanged(new Date(), false);
+  };
+
+  const bridgeAny = bridge as unknown as {
+    getDeviceInfo?: () => Promise<unknown>;
+    onDeviceStatusChanged?: (cb: (status: unknown) => void) => (() => void) | void;
+  };
+
+  if (typeof bridgeAny.getDeviceInfo === 'function') {
+    void bridgeAny.getDeviceInfo()
+      .then((info) => applyBatteryPercent(extractBatteryPercent(info)))
+      .catch(() => { });
+  }
+
+  const unsubscribeDeviceStatus =
+    typeof bridgeAny.onDeviceStatusChanged === 'function'
+      ? bridgeAny.onDeviceStatusChanged((status) => {
+        applyBatteryPercent(extractBatteryPercent(status));
+      })
+      : undefined;
 
   let speedRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -485,24 +566,34 @@ async function main() {
   }, MAP_COOLDOWN_MS);
 
   const clockInterval = setInterval(() => {
+    const now = new Date();
     void bridge.textContainerUpgrade(
       new TextContainerUpgrade({
         containerID: 2,
         containerName: 'time-container',
-        content: getTimeText(new Date()),
+        content: getTimeText(now),
       })
     );
+    void syncDateTextIfChanged(now, false);
   }, 1000);
 
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'visible') {
       persistAll();
       rearmLocation();
+      if (typeof bridgeAny.getDeviceInfo === 'function') {
+        void bridgeAny.getDeviceInfo()
+          .then((info) => applyBatteryPercent(extractBatteryPercent(info)))
+          .catch(() => { });
+      }
     }
   };
 
   const cleanupOnUnload = () => {
     persistAll();
+    if (typeof unsubscribeDeviceStatus === 'function') {
+      unsubscribeDeviceStatus();
+    }
     if (speedRetryTimer !== null) {
       clearTimeout(speedRetryTimer);
       speedRetryTimer = null;
