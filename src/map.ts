@@ -1,4 +1,29 @@
-import type { LatLon, RoadWay } from './types';
+import { readStorage, writeStorage } from './storage';
+
+export interface LatLon {
+  lat: number;
+  lon: number;
+}
+
+export interface RoadWay {
+  highway: string;
+  kind?: 'road' | 'railway';
+  points: LatLon[];
+}
+
+export interface RoadCacheCell {
+  key: string;
+  lat: number;
+  lon: number;
+  roads: RoadWay[];
+  byteSize: number;
+  updatedAt: number;
+}
+
+export interface BridgeStorageLike {
+  getLocalStorage?: (key: string) => Promise<string | null | undefined>;
+  setLocalStorage?: (key: string, value: string) => Promise<unknown>;
+}
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
@@ -6,11 +31,233 @@ const OVERPASS_ENDPOINTS = [
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
 
+const MAP_CACHE_STORAGE_KEY = 'even-g2-road-cache-v1';
+const MAX_MEMORY_CACHE_BYTES = 209715200;
+const MAX_PERSIST_CACHE_BYTES = 8388608;
+const MAP_COOLDOWN_MS = 500;
+const MAP_POLL_MS = 100;
+const MIN_MOVE_METERS = 2;
+const FETCH_TIMEOUT_MS = 4000;
+
 const PLAYER_X = 50;
 const PLAYER_Y = 72;
 
+const memoryCache = new Map<string, RoadCacheCell>();
+let totalCacheBytes = 0;
+
 let mapCanvas: HTMLCanvasElement | null = null;
 let mapCtx: CanvasRenderingContext2D | null = null;
+
+function utf8Bytes(str: string): number {
+  return new TextEncoder().encode(str).length;
+}
+
+function round5(val: number): number {
+  return Math.round(val * 100000) / 100000;
+}
+
+function removeLocal(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // 制限時は無視
+  }
+}
+
+function estimateRoadsBytes(roads: RoadWay[]): number {
+  let points = 0;
+  for (const r of roads) points += r.points.length;
+  return roads.length * 48 + points * 24 + 128;
+}
+
+function evictMemoryCache(incomingBytes: number): void {
+  while (totalCacheBytes + incomingBytes > MAX_MEMORY_CACHE_BYTES && memoryCache.size > 0) {
+    let oldestKey: string | null = null;
+    let oldestTime = Infinity;
+    for (const [k, v] of memoryCache.entries()) {
+      if (v.updatedAt < oldestTime) {
+        oldestTime = v.updatedAt;
+        oldestKey = k;
+      }
+    }
+    if (!oldestKey) break;
+    const removed = memoryCache.get(oldestKey);
+    memoryCache.delete(oldestKey);
+    if (removed) totalCacheBytes = Math.max(0, totalCacheBytes - removed.byteSize);
+  }
+}
+
+export async function clearMapCache(bridge: BridgeStorageLike): Promise<void> {
+  memoryCache.clear();
+  totalCacheBytes = 0;
+  removeLocal(MAP_CACHE_STORAGE_KEY);
+  try {
+    if (typeof bridge.setLocalStorage === 'function') {
+      await bridge.setLocalStorage(MAP_CACHE_STORAGE_KEY, '');
+    }
+  } catch {
+    // 制限時は無視
+  }
+}
+
+export function getCellKey(lat: number, lon: number): string {
+  return `${Math.floor(lat / 0.01)}_${Math.floor(lon / 0.01)}`;
+}
+
+export function getCellCenter(lat: number, lon: number): LatLon {
+  return {
+    lat: (Math.floor(lat / 0.01) + 0.5) * 0.01,
+    lon: (Math.floor(lon / 0.01) + 0.5) * 0.01,
+  };
+}
+
+export async function persistMapCache(bridge: BridgeStorageLike): Promise<void> {
+  const candidates = Array.from(memoryCache.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  const kept: Array<{
+    key: string;
+    lat: number;
+    lon: number;
+    roads: RoadWay[];
+    updatedAt: number;
+  }> = [];
+  let usedBytes = 0;
+
+  for (const cell of candidates) {
+    const compact = {
+      key: cell.key,
+      lat: round5(cell.lat),
+      lon: round5(cell.lon),
+      roads: cell.roads.map((r) => ({
+        highway: r.highway,
+        kind: r.kind,
+        points: r.points.map((p) => ({ lat: round5(p.lat), lon: round5(p.lon) })),
+      })),
+      updatedAt: cell.updatedAt,
+    };
+    const size = utf8Bytes(JSON.stringify(compact));
+    if (usedBytes + size > MAX_PERSIST_CACHE_BYTES) break;
+    kept.push(compact);
+    usedBytes += size;
+  }
+
+  while (kept.length > 0) {
+    const payload = JSON.stringify(kept);
+    if (utf8Bytes(payload) > MAX_PERSIST_CACHE_BYTES) {
+      kept.pop();
+      continue;
+    }
+    if (await writeStorage(bridge, MAP_CACHE_STORAGE_KEY, payload)) return;
+    kept.pop();
+  }
+
+  removeLocal(MAP_CACHE_STORAGE_KEY);
+}
+
+export async function hydrateMapCache(bridge: BridgeStorageLike): Promise<void> {
+  const raw = await readStorage(bridge, MAP_CACHE_STORAGE_KEY);
+  if (!raw) return;
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+
+    const sorted = [...parsed]
+      .map((item) => item as RoadCacheCell)
+      .filter((c) => c?.key && Array.isArray(c.roads) && c.roads.length > 0)
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+
+    for (const cell of sorted) {
+      if (memoryCache.has(cell.key)) continue;
+      const normalizedRoads: RoadWay[] = cell.roads.map((r) => ({
+        highway: r.highway,
+        kind:
+          r.kind === 'railway' ||
+            ['rail', 'subway', 'light_rail', 'tram'].includes(String(r.highway))
+            ? 'railway'
+            : 'road',
+        points: Array.isArray(r.points) ? r.points : [],
+      }));
+      const size = estimateRoadsBytes(normalizedRoads);
+      if (totalCacheBytes + size > MAX_MEMORY_CACHE_BYTES) break;
+      memoryCache.set(cell.key, {
+        key: cell.key,
+        lat: cell.lat,
+        lon: cell.lon,
+        roads: normalizedRoads,
+        byteSize: size,
+        updatedAt: typeof cell.updatedAt === 'number' ? cell.updatedAt : Date.now(),
+      });
+      totalCacheBytes += size;
+    }
+  } catch {
+    // 破損データは無視
+  }
+}
+
+export function putMemoryCell(
+  bridge: BridgeStorageLike,
+  key: string,
+  lat: number,
+  lon: number,
+  roads: RoadWay[]
+): void {
+  if (roads.length === 0) return;
+
+  const existing = memoryCache.get(key);
+  if (existing) totalCacheBytes = Math.max(0, totalCacheBytes - existing.byteSize);
+
+  const byteSize = estimateRoadsBytes(roads);
+  if (byteSize > MAX_MEMORY_CACHE_BYTES) return;
+
+  evictMemoryCache(byteSize);
+  memoryCache.set(key, {
+    key,
+    lat,
+    lon,
+    roads,
+    byteSize,
+    updatedAt: Date.now(),
+  });
+  totalCacheBytes += byteSize;
+  void persistMapCache(bridge);
+}
+
+export function collectCachedRoadsAround(lat: number, lon: number): {
+  roads: RoadWay[];
+  missingCells: Array<{ key: string; center: LatLon }>;
+} {
+  const seenRoads = new Set<RoadWay>();
+  const roads: RoadWay[] = [];
+  const missingCells: Array<{ key: string; center: LatLon }> = [];
+  const seenMissing = new Set<string>();
+
+  for (let dLat = -1; dLat <= 1; dLat++) {
+    for (let dLon = -1; dLon <= 1; dLon++) {
+      const sLat = lat + dLat * 0.01;
+      const sLon = lon + dLon * 0.01;
+      const key = getCellKey(sLat, sLon);
+      const cell = memoryCache.get(key);
+      if (cell) {
+        cell.updatedAt = Date.now();
+        for (const r of cell.roads) {
+          if (!seenRoads.has(r)) {
+            seenRoads.add(r);
+            roads.push(r);
+          }
+        }
+      } else if (!seenMissing.has(key)) {
+        seenMissing.add(key);
+        missingCells.push({ key, center: getCellCenter(sLat, sLon) });
+      }
+    }
+  }
+
+  return { roads, missingCells };
+}
+
+export function getMemoryCacheSize(): number {
+  return memoryCache.size;
+}
 
 function getMapContext(): CanvasRenderingContext2D | null {
   if (!mapCanvas) {
@@ -44,16 +291,6 @@ export function extractLatLon(loc: unknown): LatLon | null {
     return { lat, lon };
   }
   return null;
-}
-
-export function calcBearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const r1 = (lat1 * Math.PI) / 180;
-  const r2 = (lat2 * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const y = Math.sin(dLon) * Math.cos(r2);
-  const x = Math.cos(r1) * Math.sin(r2) - Math.sin(r1) * Math.cos(r2) * Math.cos(dLon);
-  const deg = (Math.atan2(y, x) * 180) / Math.PI;
-  return ((deg % 360) + 360) % 360;
 }
 
 export function calcDistanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -106,7 +343,7 @@ function parseOverpassRoads(json: unknown): RoadWay[] {
 
 async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
   } finally {
@@ -168,19 +405,13 @@ export async function renderRoadLinesPngBytes(
   lat: number | null,
   lon: number | null,
   roads: RoadWay[],
-  statusText: string,
-  headingDeg = 0
+  statusText: string
 ): Promise<number[]> {
   const ctx = getMapContext();
   if (!ctx || !mapCanvas) return [];
 
   ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, 100, 100);
-
-  const shouldRotate = Math.abs(headingDeg) > 0.01;
-  const rotRad = (-headingDeg * Math.PI) / 180;
-  const cos = shouldRotate ? Math.cos(rotRad) : 1;
-  const sin = shouldRotate ? Math.sin(rotRad) : 0;
 
   if (lat !== null && lon !== null && roads.length > 0) {
     const uniqueRoads = dedupeRoads(roads);
@@ -197,16 +428,8 @@ export async function renderRoadLinesPngBytes(
       let anyNearViewport = false;
 
       for (const pt of road.points) {
-        const rawX = PLAYER_X + (pt.lon - lon) * lonScale;
-        const rawY = PLAYER_Y + (lat - pt.lat) * latScale;
-        let x = rawX;
-        let y = rawY;
-        if (shouldRotate) {
-          const dx = rawX - PLAYER_X;
-          const dy = rawY - PLAYER_Y;
-          x = PLAYER_X + dx * cos - dy * sin;
-          y = PLAYER_Y + dx * sin + dy * cos;
-        }
+        const x = PLAYER_X + (pt.lon - lon) * lonScale;
+        const y = PLAYER_Y + (lat - pt.lat) * latScale;
         pts.push({ x, y });
         if (x >= -40 && x <= 140 && y >= -40 && y <= 140) {
           anyNearViewport = true;
@@ -266,9 +489,175 @@ export function buildMapRenderKey(
   lat: number,
   lon: number,
   roadCount: number,
-  statusText: string,
-  headingDeg = 0
+  statusText: string
 ): string {
-  const roundedHeading = Math.round(headingDeg / 2) * 2;
-  return `${Math.round(lat * 100000)}:${Math.round(lon * 100000)}:${roadCount}:${statusText}:${roundedHeading}`;
+  return `${Math.round(lat * 100000)}:${Math.round(lon * 100000)}:${roadCount}:${statusText}`;
+}
+
+export interface MapController {
+  onPositionInput: (pos: LatLon | null) => void;
+  reset: () => Promise<void>;
+  start: () => Promise<void>;
+  stop: () => void;
+}
+
+export function createMapController(
+  bridge: BridgeStorageLike,
+  sendPngBytes: (pngBytes: number[]) => Promise<void>
+): MapController {
+  const inflightCells = new Set<string>();
+  let statusText = 'WAIT GPS';
+  let lastRenderTime = 0;
+  let lastLat: number | null = null;
+  let lastLon: number | null = null;
+  let latestPos: LatLon | null = null;
+  let lastRenderedKey = '';
+  let computing = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollInterval: ReturnType<typeof setInterval> | null = null;
+
+  const renderFromCache = async (lat: number, lon: number) => {
+    const updated = collectCachedRoadsAround(lat, lon);
+    statusText = updated.roads.length > 0 ? '' : statusText;
+    const afterKey = buildMapRenderKey(lat, lon, updated.roads.length, statusText);
+    if (afterKey !== lastRenderedKey) {
+      lastRenderedKey = afterKey;
+      const bytes = await renderRoadLinesPngBytes(lat, lon, updated.roads, statusText);
+      if (bytes.length > 0) await sendPngBytes(bytes);
+    }
+  };
+
+  const fetchAndStoreCell = async (cell: { key: string; center: LatLon }): Promise<boolean> => {
+    if (inflightCells.has(cell.key)) return false;
+    inflightCells.add(cell.key);
+    try {
+      const fetched = await fetchNearbyRoads(cell.center.lat, cell.center.lon);
+      if (fetched !== null && fetched.length > 0) {
+        putMemoryCell(bridge, cell.key, cell.center.lat, cell.center.lon, fetched);
+        return true;
+      }
+      if (fetched !== null && fetched.length === 0 && getMemoryCacheSize() === 0) {
+        statusText = '0 ROADS';
+      } else if (fetched === null && getMemoryCacheSize() === 0) {
+        statusText = 'API ERR';
+      }
+      return false;
+    } finally {
+      inflightCells.delete(cell.key);
+    }
+  };
+
+  const prefetchMissingCells = async (
+    lat: number,
+    lon: number,
+    missingCells: Array<{ key: string; center: LatLon }>
+  ) => {
+    const currentKey = getCellKey(lat, lon);
+    const currentCell = missingCells.find((c) => c.key === currentKey);
+    const neighborCells = missingCells.filter((c) => c.key !== currentKey);
+
+    if (currentCell) {
+      const gotCurrent = await fetchAndStoreCell(currentCell);
+      if (gotCurrent) {
+        await renderFromCache(lat, lon);
+      }
+    }
+
+    for (const cell of neighborCells) {
+      const gotNeighbor = await fetchAndStoreCell(cell);
+      if (gotNeighbor) {
+        await renderFromCache(lat, lon);
+      }
+    }
+  };
+
+  const maybeUpdate = async (force = false) => {
+    if (!latestPos || computing) return;
+
+    const { lat, lon } = latestPos;
+    const now = Date.now();
+    const isFirst = lastLat === null || lastLon === null;
+    const movedEnough = isFirst || calcDistanceMeters(lastLat!, lastLon!, lat, lon) >= MIN_MOVE_METERS;
+    if (!force && !movedEnough) return;
+
+    const remaining = MAP_COOLDOWN_MS - (now - lastRenderTime);
+    if (!force && remaining > 0) {
+      if (retryTimer === null) {
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void maybeUpdate(false);
+        }, remaining);
+      }
+      return;
+    }
+
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+
+    computing = true;
+    try {
+      const { roads, missingCells } = collectCachedRoadsAround(lat, lon);
+      statusText = roads.length > 0 ? '' : missingCells.length > 0 ? 'LOADING...' : '0 ROADS';
+
+      const key = buildMapRenderKey(lat, lon, roads.length, statusText);
+      if (key !== lastRenderedKey) {
+        lastRenderedKey = key;
+        const bytes = await renderRoadLinesPngBytes(lat, lon, roads, statusText);
+        if (bytes.length > 0) await sendPngBytes(bytes);
+      }
+
+      lastLat = lat;
+      lastLon = lon;
+      lastRenderTime = Date.now();
+
+      if (missingCells.length > 0) void prefetchMissingCells(lat, lon, missingCells);
+    } finally {
+      computing = false;
+    }
+  };
+
+  return {
+    onPositionInput(pos: LatLon | null) {
+      if (!pos) return;
+      latestPos = pos;
+      void maybeUpdate(false);
+    },
+    async reset() {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      await clearMapCache(bridge);
+      inflightCells.clear();
+      lastLat = null;
+      lastLon = null;
+      latestPos = null;
+      lastRenderTime = 0;
+      statusText = 'WAIT GPS';
+      lastRenderedKey = `empty:${statusText}`;
+      const bytes = await renderRoadLinesPngBytes(null, null, [], statusText);
+      if (bytes.length > 0) await sendPngBytes(bytes);
+    },
+    async start() {
+      const bytes = await renderRoadLinesPngBytes(null, null, [], statusText);
+      if (bytes.length > 0) await sendPngBytes(bytes);
+      if (pollInterval === null) {
+        pollInterval = setInterval(() => {
+          void maybeUpdate(false);
+        }, MAP_POLL_MS);
+      }
+    },
+    stop() {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (pollInterval !== null) {
+        clearInterval(pollInterval);
+        pollInterval = null;
+      }
+    },
+  };
 }

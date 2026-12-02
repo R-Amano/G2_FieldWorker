@@ -7,6 +7,11 @@ interface SpeedSample {
   timeMs: number;
 }
 
+const SPEED_COOLDOWN_MS = 100;
+const SPEED_POLL_MS = 25;
+const SPEED_WIDTH = 150;
+const SPEED_HEIGHT = 80;
+
 let speedCanvas: HTMLCanvasElement | null = null;
 let speedCtx: CanvasRenderingContext2D | null = null;
 
@@ -19,8 +24,8 @@ let lastSpeedKmh: number | null = null;
 function getSpeedContext(): CanvasRenderingContext2D | null {
   if (!speedCanvas) {
     speedCanvas = document.createElement('canvas');
-    speedCanvas.width = 176;
-    speedCanvas.height = 76;
+    speedCanvas.width = SPEED_WIDTH;
+    speedCanvas.height = SPEED_HEIGHT;
     speedCtx = speedCanvas.getContext('2d', { willReadFrequently: false });
   }
   return speedCtx;
@@ -36,7 +41,7 @@ function resetToZero(nowMs: number): string {
   samples.length = 0;
   lastSpeedKmh = 0;
   lastValidAt = nowMs;
-  return ' 0 km/h';
+  return '0';
 }
 
 function parseSdkSpeedKmh(loc: unknown): number | null {
@@ -90,13 +95,13 @@ export function resolveAgileSpeedText(loc?: unknown, pos: LatLon | null = null):
       return resetToZero(nowMs);
     }
     return lastSpeedKmh !== null && nowMs - lastValidAt < 600
-      ? ` ${Math.round(lastSpeedKmh)} km/h`
-      : ' -- km/h';
+      ? String(Math.round(lastSpeedKmh))
+      : '--';
   }
 
   lastSpeedKmh = speedKmh;
   lastValidAt = nowMs;
-  return ` ${Math.round(speedKmh)} km/h`;
+  return String(Math.round(speedKmh));
 }
 
 export async function renderSpeedPngBytes(speedText: string): Promise<number[]> {
@@ -104,24 +109,102 @@ export async function renderSpeedPngBytes(speedText: string): Promise<number[]> 
   if (!ctx || !speedCanvas) return [];
 
   ctx.fillStyle = '#000000';
-  ctx.fillRect(0, 0, 176, 76);
+  ctx.fillRect(0, 0, SPEED_WIDTH, SPEED_HEIGHT);
 
   ctx.fillStyle = '#FFFFFF';
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
-
-  const match = speedText.match(/^(\d+|--)\s*(km\/h)$/);
-  if (match) {
-    ctx.font = 'bold 42px monospace';
-    ctx.fillText(match[1], 4, 40);
-
-    const w = ctx.measureText(match[1]).width;
-    ctx.font = 'bold 16px monospace';
-    ctx.fillText('km/h', 8 + w, 46);
-  } else {
-    ctx.font = 'bold 26px monospace';
-    ctx.fillText(speedText, 4, 39);
-  }
+  ctx.font = 'bold 58px sans-serif';
+  ctx.fillText(speedText.trim(), 4, SPEED_HEIGHT / 2 + 2);
 
   return canvasToPngBytes(speedCanvas);
+}
+
+export interface SpeedController {
+  onLocationInput: (loc: unknown, pos: LatLon | null) => void;
+  start: () => Promise<void>;
+  stop: () => void;
+}
+
+export function createSpeedController(
+  sendPngBytes: (pngBytes: number[]) => Promise<void>
+): SpeedController {
+  let lastSentSpeedText = '';
+  let lastSpeedSentAt = 0;
+  let speedUpdating = false;
+  let pendingSpeedText: string | null = null;
+  let speedRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollInterval: ReturnType<typeof setInterval> | null = null;
+
+  const pushSpeedText = async (speedText: string, force = false) => {
+    if (!force && speedText === lastSentSpeedText && !speedUpdating) return;
+
+    const now = Date.now();
+    const remaining = SPEED_COOLDOWN_MS - (now - lastSpeedSentAt);
+    if (!force && remaining > 0) {
+      pendingSpeedText = speedText;
+      if (speedRetryTimer === null) {
+        speedRetryTimer = setTimeout(() => {
+          speedRetryTimer = null;
+          const next = pendingSpeedText;
+          pendingSpeedText = null;
+          if (next) void pushSpeedText(next, false);
+        }, remaining);
+      }
+      return;
+    }
+
+    if (speedUpdating) {
+      pendingSpeedText = speedText;
+      return;
+    }
+
+    if (speedRetryTimer !== null) {
+      clearTimeout(speedRetryTimer);
+      speedRetryTimer = null;
+    }
+
+    speedUpdating = true;
+    lastSentSpeedText = speedText;
+    lastSpeedSentAt = Date.now();
+    try {
+      const pngBytes = await renderSpeedPngBytes(speedText);
+      if (pngBytes.length > 0) {
+        await sendPngBytes(pngBytes);
+      }
+    } catch (err) {
+      console.warn('[Speed] Image update failed:', err);
+    } finally {
+      speedUpdating = false;
+      const next = pendingSpeedText;
+      pendingSpeedText = null;
+      if (next && next !== lastSentSpeedText) {
+        void pushSpeedText(next, false);
+      }
+    }
+  };
+
+  return {
+    onLocationInput(loc: unknown, pos: LatLon | null) {
+      void pushSpeedText(resolveAgileSpeedText(loc, pos));
+    },
+    async start() {
+      await pushSpeedText('--', true);
+      if (pollInterval === null) {
+        pollInterval = setInterval(() => {
+          void pushSpeedText(resolveAgileSpeedText());
+        }, SPEED_POLL_MS);
+      }
+    },
+    stop() {
+      if (speedRetryTimer !== null) {
+        clearTimeout(speedRetryTimer);
+        speedRetryTimer = null;
+      }
+      if (pollInterval !== null) {
+        clearInterval(pollInterval);
+        pollInterval = null;
+      }
+    },
+  };
 }

@@ -46,7 +46,7 @@
       box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 14px;
     }
 
     .app-header {
@@ -68,13 +68,30 @@
       color: var(--muted);
     }
 
-    #memo-input {
-      width: 100%;
-      min-height: 300px;
+    .section-box {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
       padding: 12px;
       border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--bg);
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: 0.9rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    #memo-input {
+      width: 100%;
+      min-height: 180px;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel);
       color: var(--text);
       font-size: 1rem;
       line-height: 1.5;
@@ -150,9 +167,18 @@
       <h1 class="app-title">Field Worker</h1>
       <span class="app-sub">Even G2 コントロール</span>
     </div>
-    <textarea id="memo-input" rows="4" placeholder="グラスに表示するメモを入力"></textarea>
-    <button id="memo-send" type="button">グラスに反映</button>
-    <button id="cache-clear" type="button">地図キャッシュを削除</button>
+
+    <section class="section-box" aria-labelledby="memo-heading">
+      <h2 id="memo-heading" class="section-title">メモ</h2>
+      <textarea id="memo-input" rows="4" placeholder="グラスに表示するメモを入力"></textarea>
+      <button id="memo-send" type="button">グラスに反映</button>
+    </section>
+
+    <section class="section-box" aria-labelledby="map-heading">
+      <h2 id="map-heading" class="section-title">地図</h2>
+      <button id="cache-clear" type="button">地図キャッシュを削除</button>
+    </section>
+
     <p class="app-footer">
       周辺道路データは Overpass API を通じて OpenStreetMap から取得しています。<br />
       地図データ &copy; OpenStreetMap contributors（ODbL）
