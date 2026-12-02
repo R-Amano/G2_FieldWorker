@@ -85,6 +85,13 @@
       color: var(--text);
     }
 
+    .cache-usage {
+      margin: 0;
+      font-size: 0.84rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
     #memo-input {
       width: 100%;
       min-height: 180px;
@@ -176,6 +183,8 @@
 
     <section class="section-box" aria-labelledby="map-heading">
       <h2 id="map-heading" class="section-title">地図</h2>
+      <p id="persist-cache-usage" class="cache-usage">永続キャッシュ: 0 B（0 セル）</p>
+      <p id="memory-cache-usage" class="cache-usage">メモリキャッシュ: 0 B（0 セル）</p>
       <button id="cache-clear" type="button">地図キャッシュを削除</button>
     </section>
 

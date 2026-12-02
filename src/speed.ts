@@ -1,5 +1,4 @@
-import type { LatLon } from './types';
-import { calcDistanceMeters } from './map';
+import { calcDistanceMeters, type LatLon } from './map';
 
 interface SpeedSample {
   lat: number;
@@ -11,6 +10,11 @@ const SPEED_COOLDOWN_MS = 100;
 const SPEED_POLL_MS = 25;
 const SPEED_WIDTH = 150;
 const SPEED_HEIGHT = 80;
+const SPEED_PADDING_X = 12;
+
+const STOP_SPEED_KMH = 1.5;
+const MIN_STOP_DIST_METERS = 0.5;
+const STALE_TIMEOUT_MS = 800;
 
 let speedCanvas: HTMLCanvasElement | null = null;
 let speedCtx: CanvasRenderingContext2D | null = null;
@@ -18,6 +22,7 @@ let speedCtx: CanvasRenderingContext2D | null = null;
 const samples: SpeedSample[] = [];
 let lastLoc: unknown = null;
 let lastPos: LatLon | null = null;
+let lastMoveAt = 0;
 let lastValidAt = 0;
 let lastSpeedKmh: number | null = null;
 
@@ -55,53 +60,72 @@ function parseSdkSpeedKmh(loc: unknown): number | null {
 
 function calcInstantCoordSpeedKmh(pos: LatLon, nowMs: number): number | null {
   const prev = samples[samples.length - 1];
-  if (prev && nowMs - prev.timeMs < 15) return null;
+  if (prev && nowMs - prev.timeMs < 50) return null;
 
   samples.push({ lat: pos.lat, lon: pos.lon, timeMs: nowMs });
   if (samples.length > 2) samples.shift();
   if (samples.length < 2) return null;
 
   const dtSec = (samples[1].timeMs - samples[0].timeMs) / 1000;
-  if (dtSec < 0.04 || dtSec > 4) return null;
+  if (dtSec < 0.1 || dtSec > 4) return null;
 
   const distM = calcDistanceMeters(samples[0].lat, samples[0].lon, samples[1].lat, samples[1].lon);
-  if (distM < 0.15) return 0;
+  if (distM < MIN_STOP_DIST_METERS) return 0;
 
+  lastMoveAt = nowMs;
   const kmh = (distM / dtSec) * 3.6;
   return kmh <= 300 ? kmh : null;
+}
+
+export function getLastSpeedKmh(): number | null {
+  if (lastSpeedKmh !== null && Date.now() - lastValidAt > STALE_TIMEOUT_MS) {
+    return 0;
+  }
+  return lastSpeedKmh;
 }
 
 export function resolveAgileSpeedText(loc?: unknown, pos: LatLon | null = null): string {
   const nowMs = Date.now();
   if (loc !== undefined) lastLoc = loc;
-  if (pos !== null) lastPos = pos;
+  if (pos !== null) {
+    if (!lastPos || calcDistanceMeters(lastPos.lat, lastPos.lon, pos.lat, pos.lon) >= MIN_STOP_DIST_METERS) {
+      lastMoveAt = nowMs;
+    }
+    lastPos = pos;
+  }
 
   const activeLoc = loc !== undefined ? loc : lastLoc;
   const activePos = pos !== null ? pos : lastPos;
 
   const sdkKmh = parseSdkSpeedKmh(activeLoc);
-  if (sdkKmh !== null && sdkKmh < 0.4) return resetToZero(nowMs);
-
-  const coordKmh = activePos ? calcInstantCoordSpeedKmh(activePos, nowMs) : null;
-  if (coordKmh === 0 && sdkKmh === null) return resetToZero(nowMs);
-
-  const speedKmh =
-    sdkKmh !== null && coordKmh !== null
-      ? Math.max(sdkKmh, coordKmh)
-      : (sdkKmh ?? coordKmh);
-
-  if (speedKmh === null) {
-    if (lastSpeedKmh !== null && nowMs - lastValidAt > 1200) {
-      return resetToZero(nowMs);
-    }
-    return lastSpeedKmh !== null && nowMs - lastValidAt < 600
-      ? String(Math.round(lastSpeedKmh))
-      : '--';
+  if (sdkKmh !== null) {
+    if (sdkKmh < STOP_SPEED_KMH) return resetToZero(nowMs);
+    lastSpeedKmh = sdkKmh;
+    lastValidAt = nowMs;
+    return String(Math.round(sdkKmh));
   }
 
-  lastSpeedKmh = speedKmh;
-  lastValidAt = nowMs;
-  return String(Math.round(speedKmh));
+  const coordKmh = activePos ? calcInstantCoordSpeedKmh(activePos, nowMs) : null;
+  if (coordKmh === 0) return resetToZero(nowMs);
+
+  if (lastMoveAt > 0 && nowMs - lastMoveAt > STALE_TIMEOUT_MS) {
+    return resetToZero(nowMs);
+  }
+
+  if (coordKmh !== null) {
+    if (coordKmh < STOP_SPEED_KMH) return resetToZero(nowMs);
+    lastSpeedKmh = coordKmh;
+    lastValidAt = nowMs;
+    return String(Math.round(coordKmh));
+  }
+
+  if (lastSpeedKmh !== null && nowMs - lastValidAt > STALE_TIMEOUT_MS) {
+    return resetToZero(nowMs);
+  }
+
+  return lastSpeedKmh !== null && nowMs - lastValidAt < 600
+    ? String(Math.round(lastSpeedKmh))
+    : '--';
 }
 
 export async function renderSpeedPngBytes(speedText: string): Promise<number[]> {
@@ -111,11 +135,14 @@ export async function renderSpeedPngBytes(speedText: string): Promise<number[]> 
   ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, SPEED_WIDTH, SPEED_HEIGHT);
 
+  const text = speedText.trim();
+  const maxWidth = SPEED_WIDTH - SPEED_PADDING_X * 2;
+
   ctx.fillStyle = '#FFFFFF';
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
-  ctx.font = 'bold 58px sans-serif';
-  ctx.fillText(speedText.trim(), 4, SPEED_HEIGHT / 2 + 2);
+  ctx.font = "bold 58px 'Helvetica Neue', Arial, sans-serif";
+  ctx.fillText(text, SPEED_PADDING_X, SPEED_HEIGHT / 2 + 2, maxWidth);
 
   return canvasToPngBytes(speedCanvas);
 }

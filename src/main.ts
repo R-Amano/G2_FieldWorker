@@ -9,7 +9,7 @@ import {
   OsEventTypeList,
 } from '@evenrealities/even_hub_sdk';
 import { readStorage, writeStorage } from './storage';
-import { createSpeedController } from './speed';
+import { createSpeedController, getLastSpeedKmh } from './speed';
 import {
   createMapController,
   extractLatLon,
@@ -153,9 +153,9 @@ async function main() {
       imageObject: [
         new ImageContainerProperty({
           xPosition: 10,
-          yPosition: 185,
+          yPosition: 175,
           width: 150,
-          height: 80,
+          height: 100,
           containerID: 4,
           containerName: 'speed-container',
         }),
@@ -259,7 +259,7 @@ async function main() {
     }
   };
 
-  const mapController = createMapController(storageBridge, pushMapPng);
+  const mapController = createMapController(storageBridge, pushMapPng, getLastSpeedKmh);
 
   await speedController.start();
   await mapController.start();
@@ -294,6 +294,7 @@ async function main() {
   const handleLocationInput = (loc: unknown) => {
     const pos = extractLatLon(loc);
     speedController.onLocationInput(loc, pos);
+    mapController.setSpeedKmh(getLastSpeedKmh());
     mapController.onPositionInput(pos);
   };
 
