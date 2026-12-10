@@ -4,187 +4,148 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Field Worker</title>
+  <title>Field Worker 2</title>
   <style>
     :root {
-      color-scheme: dark;
-      --bg: #0f172a;
-      --panel: #1e293b;
-      --border: #334155;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-hover: #0ea5e9;
-      --accent-text: #082f49;
-      --danger: #ef4444;
-      --danger-hover: #dc2626;
+      --bg: #0e1116;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #2ea043;
+      --accent-hover: #3fb950;
     }
 
     * {
       box-sizing: border-box;
     }
 
+    html,
     body {
       margin: 0;
-      min-height: 100dvh;
-      padding: 20px 16px;
+      height: 100dvh;
+      overflow: hidden;
+      padding: 28px 20px;
       background: var(--bg);
       color: var(--text);
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif;
-      display: flex;
-      justify-content: center;
-      align-items: flex-start;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
 
-    #app {
+    .wrap {
+      max-width: 560px;
+      margin: 0 auto;
+    }
+
+    .top {
+      margin-bottom: 12px;
+    }
+
+    .title {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+    }
+
+    textarea {
       width: 100%;
-      max-width: 480px;
-      background: var(--panel);
+      height: 180px;
+      resize: none;
+      padding: 12px 14px;
+      border-radius: 8px;
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 18px;
-      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-
-    .app-header {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .app-title {
-      margin: 0;
-      font-size: 1.1rem;
-      font-weight: 700;
-      letter-spacing: 0.02em;
-    }
-
-    .app-sub {
-      font-size: 0.78rem;
-      color: var(--muted);
-    }
-
-    .section-box {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      padding: 12px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-    }
-
-    .section-title {
-      margin: 0;
-      font-size: 0.9rem;
-      font-weight: 700;
+      background: transparent;
       color: var(--text);
-    }
-
-    #memo-input {
-      width: 100%;
-      min-height: 180px;
-      padding: 12px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--panel);
-      color: var(--text);
-      font-size: 1rem;
-      line-height: 1.5;
-      resize: vertical;
+      font: inherit;
+      font-size: 15px;
+      line-height: 1.6;
       outline: none;
-      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
 
-    #memo-input:focus {
+    textarea:focus {
       border-color: var(--accent);
-      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.2);
     }
 
-    #memo-input::placeholder {
-      color: var(--muted);
+    .bottom {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 12px;
     }
 
-    #memo-send {
-      width: 100%;
-      padding: 12px 16px;
+    button {
+      padding: 9px 18px;
       border: none;
-      border-radius: 10px;
+      border-radius: 8px;
       background: var(--accent);
-      color: var(--accent-text);
-      font-size: 0.98rem;
-      font-weight: 700;
+      color: #fff;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
       cursor: pointer;
-      transition: background-color 0.15s ease, transform 0.08s ease;
     }
 
-    #memo-send:hover {
+    button:hover {
       background: var(--accent-hover);
     }
 
-    #memo-send:active {
-      transform: scale(0.99);
+    button:active {
+      transform: scale(0.98);
     }
 
-    #cache-clear {
-      width: 100%;
-      padding: 10px 16px;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      background: transparent;
-      color: var(--danger);
-      font-size: 0.92rem;
-      font-weight: 700;
-      cursor: pointer;
-      transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+    .cache {
+      margin-top: 24px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
     }
 
-    #cache-clear:hover {
-      background: rgba(239, 68, 68, 0.12);
-      border-color: var(--danger-hover);
-    }
-
-    #cache-clear:active {
-      transform: scale(0.99);
-    }
-
-    .app-footer {
-      margin: 0;
-      font-size: 0.74rem;
-      line-height: 1.5;
+    .cache-label {
+      font-size: 13px;
       color: var(--muted);
+    }
+
+    .btn-sub {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    .btn-sub:hover {
+      background: #161b22;
+      border-color: var(--muted);
     }
   </style>
 </head>
 
 <body>
-  <div id="app">
-    <div class="app-header">
-      <h1 class="app-title">Field Worker</h1>
-      <span class="app-sub">Even G2 コントロール</span>
+  <div class="wrap">
+    <div class="top">
+      <span class="title">Field Worker 2</span>
     </div>
 
-    <section class="section-box" aria-labelledby="memo-heading">
-      <h2 id="memo-heading" class="section-title">メモ</h2>
-      <textarea id="memo-input" rows="4" placeholder="グラスに表示するメモを入力"></textarea>
-      <button id="memo-send" type="button">グラスに反映</button>
-    </section>
+    <textarea id="memo" placeholder="HUDに表示するメモを入力…"></textarea>
 
-    <section class="section-box" aria-labelledby="map-heading">
-      <h2 id="map-heading" class="section-title">地図</h2>
-      <button id="cache-clear" type="button">地図キャッシュを削除</button>
-    </section>
+    <div class="bottom">
+      <button id="save" type="button">HUDへ反映</button>
+    </div>
 
-    <p class="app-footer">
-      周辺道路データは Overpass API を通じて OpenStreetMap から取得しています。<br />
-      地図データ &copy; OpenStreetMap contributors（ODbL）
-    </p>
+    <div class="cache">
+      <span class="cache-label">キャッシュ</span>
+      <button id="clear-speed-cache" class="btn-sub" type="button">速度イメージキャッシュのリロード</button>
+    </div>
   </div>
-  <script type="module" src="/src/main.ts"></script>
+
+  <script type="module">
+    import './src/main.ts'
+    import { getMemo, setMemo } from './src/storage.ts'
+    import { clearSpeedCache } from './src/spCache.ts'
+
+    const el = document.getElementById('memo')
+    el.value = getMemo()
+
+    document.getElementById('save').onclick = () => setMemo(el.value)
+    document.getElementById('clear-speed-cache').onclick = () => clearSpeedCache()
+  </script>
 </body>
 
 </html>

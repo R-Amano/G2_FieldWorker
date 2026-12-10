@@ -1,49 +1,28 @@
-import type { BridgeStorageLike } from './map';
+import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
 
-function readLocal(key: string): string {
-  try {
-    return window.localStorage.getItem(key) ?? '';
-  } catch {
-    return '';
-  }
+const KEY = 'even_hud_memo'
+const EVENT = 'even_hud_memo_change'
+let bridge: EvenAppBridge | null = null
+let current = ''
+
+const emit = (text: string): void => {
+  current = text
+  window.dispatchEvent(new CustomEvent(EVENT, { detail: text }))
 }
 
-function writeLocal(key: string, value: string): void {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    // 制限時は無視
-  }
+export const initMemoStorage = async (b: EvenAppBridge): Promise<string> => {
+  bridge = b
+  current = (await bridge.getLocalStorage(KEY)) ?? ''
+  return current
 }
 
-export async function readStorage(bridge: BridgeStorageLike, key: string): Promise<string> {
-  try {
-    if (typeof bridge.getLocalStorage === 'function') {
-      const val = await bridge.getLocalStorage(key);
-      if (typeof val === 'string') {
-        writeLocal(key, val);
-        return val;
-      }
-    }
-  } catch {
-    // フォールバックへ
-  }
-  return readLocal(key);
+export const getMemo = (): string => current
+
+export const setMemo = (text: string): void => {
+  emit(text)
+  void bridge?.setLocalStorage(KEY, text)
 }
 
-export async function writeStorage(
-  bridge: BridgeStorageLike,
-  key: string,
-  value: string
-): Promise<boolean> {
-  writeLocal(key, value);
-  try {
-    if (typeof bridge.setLocalStorage === 'function') {
-      await bridge.setLocalStorage(key, value);
-      return true;
-    }
-  } catch {
-    // フォールバックへ
-  }
-  return readLocal(key) === value;
+export const onMemoChange = (cb: (text: string) => void): void => {
+  window.addEventListener(EVENT, (e) => cb((e as CustomEvent<string>).detail))
 }
